@@ -52,6 +52,10 @@ class FPSCounter:
         return (len(self._t) - 1) / (self._t[-1] - self._t[0])
 
 
+def _parse_prompts(raw):
+    return [s.strip() for s in raw.split(",") if s.strip()] if raw else None
+
+
 def train_model(args):
     save_path = args.checkpoint or "checkpoints/hoi_head.pt"
     print("[Train] Building clip-level temporal dataset from:", args.data)
@@ -62,6 +66,11 @@ def train_model(args):
         batch_size=args.batch_size,
         lr=args.lr,
         device=args.device,
+        backend_name=args.backend,
+        yolo_path=args.pose_model,
+        yolo_det_path=args.det_model,
+        det_prompts=_parse_prompts(args.prompts),
+        imgsz=args.imgsz,
     )
     return save_path
 
@@ -69,7 +78,14 @@ def train_model(args):
 def run_live(args):
     device = args.device
 
-    model = OnePassHOINet(device=device).to(device)
+    model = OnePassHOINet(
+        backend_name=args.backend,
+        yolo_pose_path=args.pose_model,
+        yolo_det_path=args.det_model,
+        det_prompts=_parse_prompts(args.prompts),
+        imgsz=args.imgsz,
+        device=device,
+    ).to(device)
     model_summary(model.head)
 
     if args.checkpoint:
@@ -165,6 +181,16 @@ def parse_args():
     p.add_argument("--no-checkpoint", action="store_true",
                    help="Run with random weights (testing only)")
     p.add_argument("--camera", type=int, default=0)
+    p.add_argument("--backend", default="ultralytics",
+                   help="Registered PerceptionBackend name (default: ultralytics)")
+    p.add_argument("--pose-model", default="yolov8n-pose.pt", dest="pose_model",
+                   help="Pose model weights (e.g. yolov8n-pose.pt, yolo11s-pose.pt)")
+    p.add_argument("--det-model", default="yolov8n.pt", dest="det_model",
+                   help="Object detector weights (e.g. yolov8n.pt, yolo11s.pt, rtdetr-l.pt, yolov8s-worldv2.pt)")
+    p.add_argument("--prompts", default=None,
+                   help="Comma-separated open-vocab object prompts for YOLO-World/YOLOE")
+    p.add_argument("--imgsz", type=int, default=320,
+                   help="Inference image size for pose/object perception (default: 320)")
     p.add_argument("--device", default=_best_device, choices=["cuda", "cpu", "mps"])
     p.add_argument("--save", default=None,
                    help="Save annotated output to .mp4")

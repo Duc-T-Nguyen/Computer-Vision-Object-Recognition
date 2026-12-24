@@ -201,6 +201,16 @@ def parse_args():
     p.add_argument("--lr",         type=float, default=1e-3)
     p.add_argument("--conf",       type=float, default=0.40,
                    help="YOLO detection confidence threshold")
+    p.add_argument("--backend",    default="ultralytics",
+                   help="Registered PerceptionBackend name (default: ultralytics)")
+    p.add_argument("--pose-model", default="yolov8n-pose.pt", dest="pose_model",
+                   help="Pose model weights (e.g. yolov8n-pose.pt, yolo11s-pose.pt)")
+    p.add_argument("--det-model",  default="yolov8n.pt", dest="det_model",
+                   help="Object detector weights (e.g. yolov8n.pt, yolo11s.pt, rtdetr-l.pt, yolov8s-worldv2.pt)")
+    p.add_argument("--prompts",    default=None,
+                   help="Comma-separated open-vocab object prompts for YOLO-World/YOLOE")
+    p.add_argument("--imgsz",      type=int,   default=320,
+                   help="Inference image size for pose/object perception (default: 320)")
     # Auto-select best device: MPS (Apple M-series) > CUDA > CPU
     _best_device = (
         "mps"  if torch.backends.mps.is_available() else
@@ -217,6 +227,10 @@ def parse_args():
 
 if __name__ == "__main__":
     args = parse_args()
+    det_prompts = (
+        [s.strip() for s in args.prompts.split(",") if s.strip()]
+        if args.prompts else None
+    )
 
     if args.train:
         # Train only the HOI head — no detector needed
@@ -227,11 +241,21 @@ if __name__ == "__main__":
             batch_size=args.batch_size,
             lr=args.lr,
             device=args.device,
+            backend_name=args.backend,
+            yolo_path=args.pose_model,
+            yolo_det_path=args.det_model,
+            det_prompts=det_prompts,
+            imgsz=args.imgsz,
         )
     else:
         # Load detector (YOLO always works, HOI head optional)
         detector = HOIDetector(
             hoi_head_path=args.checkpoint,
+            backend_name=args.backend,
+            yolo_path=args.pose_model,
+            yolo_det_path=args.det_model,
+            det_prompts=det_prompts,
+            imgsz=args.imgsz,
             conf=args.conf,
             device=args.device,
         )
