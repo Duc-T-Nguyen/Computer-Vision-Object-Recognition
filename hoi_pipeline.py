@@ -34,6 +34,7 @@ from hoi_model import (
     model_summary,
     train_hoi_head,
 )
+from hoi_ui import InteractiveHOIWindow
 
 W, H = 640, 480
 
@@ -71,19 +72,24 @@ def train_model(args):
         yolo_det_path=args.det_model,
         det_prompts=_parse_prompts(args.prompts),
         imgsz=args.imgsz,
+        hoi_arch=args.arch,
+        init_weights=args.init_weights,
+        public_weight=args.public_weight,
     )
     return save_path
 
 
 def run_live(args):
     device = args.device
+    prompts = _parse_prompts(args.prompts)
 
     model = OnePassHOINet(
         backend_name=args.backend,
         yolo_pose_path=args.pose_model,
         yolo_det_path=args.det_model,
-        det_prompts=_parse_prompts(args.prompts),
+        det_prompts=prompts,
         imgsz=args.imgsz,
+        hoi_arch=args.arch,
         device=device,
     ).to(device)
     model_summary(model.head)
@@ -97,54 +103,58 @@ def run_live(args):
     model._ensure_perception()
 
     cam = LatestFrameCamera(camera_idx=args.camera, width=W, height=H, fps=30)
+    ui = InteractiveHOIWindow(
+        window_name="HOI — OnePassHOINet Studio",
+        start_running=(not args.start_paused),
+    )
+    ui.ensure_initial_preset(args.pose_model, args.det_model, prompts=prompts, imgsz=args.imgsz)
+    ui.attach()
 
     writer = None
-    if args.save:
-        writer = cv2.VideoWriter(
-            args.save, cv2.VideoWriter_fourcc(*"mp4v"), 30, (W, H)
-        )
-
     fps = FPSCounter()
     events = []
     fidx = 0
+    last_frame = None
+    last_pred = None
 
-    print("[Pipeline] Running (latest-frame thread + parallel YOLO @ 320) — q: quit | s: screenshot | r: reset")
+    print("[Pipeline] Interactive UI running — click buttons or press SPACE: pause/resume | M: switch model | R: reset | S: screenshot | Q: quit")
 
     try:
-        while True:
+        while not ui.should_quit:
             ok, frame = cam.read()
-            if not ok or frame is None:
-                time.sleep(0.005)
+            if ok and frame is not None:
+                if frame.shape[:2] != (H, W):
+                    frame = cv2.resize(frame, (W, H))
+                last_frame = frame
+
+            if last_frame is None:
+                time.sleep(0.01)
                 continue
-            fidx += 1
 
-            if frame.shape[:2] != (H, W):
-                frame = cv2.resize(frame, (W, H))
+            if ui.running and ok and frame is not None:
+                fidx += 1
+                last_pred = model.predict(last_frame)
+                fps.tick()
+                if last_pred.hoi_class != "no_interaction":
+                    events.append(last_pred.hoi_class)
+                    if fidx % 15 == 0:
+                        sc = ", ".join(f"{c}:{v:.2f}" for c, v in last_pred.scores.items())
+                        print(f"[{fidx:06d}] {last_pred.hoi_class:<16} conf={last_pred.confidence:.2f}  scores={{{sc}}}")
 
-            pred = model.predict(frame)
-
-            fps.tick()
-            annotated = draw_results(frame, pred, fps.fps)
-
-            cv2.imshow("HOI — OnePassHOINet", annotated)
+            canvas = ui.render(last_frame, last_pred, model.model_info(), fps.fps if ui.running else 0.0)
+            if args.save and writer is None:
+                ch, cw = canvas.shape[:2]
+                writer = cv2.VideoWriter(args.save, cv2.VideoWriter_fourcc(*"mp4v"), 30, (cw, ch))
             if writer:
-                writer.write(annotated)
+                writer.write(canvas)
 
-            if pred.hoi_class != "no_interaction":
-                events.append(pred.hoi_class)
-                if fidx % 15 == 0:
-                    sc = ", ".join(f"{c}:{v:.2f}" for c, v in pred.scores.items())
-                    print(f"[{fidx:06d}] {pred.hoi_class:<16} conf={pred.confidence:.2f}  scores={{{sc}}}")
-
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q"):
-                break
-            elif key == ord("r"):
-                model.reset_temporal_state()
-                print("[Pipeline] Temporal buffer reset.")
-            elif key == ord("s"):
+            cv2.imshow(ui.window_name, canvas)
+            key = cv2.waitKey(1 if ui.running else 25) & 0xFF
+            ev = ui.handle_actions(model, key=key)
+            if ev == "screenshot":
                 fn = f"hoi_{fidx:06d}.jpg"
-                cv2.imwrite(fn, annotated)
+                cv2.imwrite(fn, canvas)
+                ui.set_status(f"Saved {fn}", frames=35)
                 print(f"[Pipeline] Screenshot → {fn}")
 
     finally:
@@ -191,6 +201,14 @@ def parse_args():
                    help="Comma-separated open-vocab object prompts for YOLO-World/YOLOE")
     p.add_argument("--imgsz", type=int, default=320,
                    help="Inference image size for pose/object perception (default: 320)")
+    p.add_argument("--arch", default="hybrid", choices=["hybrid", "tcn"],
+                   help="HOI head architecture: hybrid (Multi-Stream TCN+GRU) or tcn")
+    p.add_argument("--init-weights", default=None, dest="init_weights",
+                   help="Pretrained HOI head .pt checkpoint to fine-tune from during --train")
+    p.add_argument("--public-weight", type=float, default=0.65, dest="public_weight",
+                   help="Sampling weight for public dataset clips (`pub_*`) relative to local clips")
+    p.add_argument("--start-paused", action="store_true", dest="start_paused",
+                   help="Start live UI paused until you click START")
     p.add_argument("--device", default=_best_device, choices=["cuda", "cpu", "mps"])
     p.add_argument("--save", default=None,
                    help="Save annotated output to .mp4")

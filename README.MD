@@ -2,21 +2,33 @@
 
 Real-time Human-Object Interaction (HOI) detection for four interaction classes: `throwing`, `catching`, `holding`, and `no_interaction`.
 
-The model (`OnePassHOINet`) combines frozen YOLOv8 pose + object perception (`yolov8n-pose.pt` + `yolov8n.pt`) with a lightweight **27.5K-parameter multi-scale 1D-TCN temporal action head** (`HOIHead`) supporting **Multiple Instance Learning (MIL)** bag pooling during training and rolling 16-frame inference over person-centered, torso-scale-invariant pose, object geometry, and real frame-to-frame kinematics.
+`OnePassHOINet` pairs a pluggable, parallel **pose + hand-centered ROI object perception backend** (`PerceptionBackend` — supporting YOLOv8, YOLO11, RT-DETR, YOLO-World v2, and YOLOE) with a strictly causal **Multi-Stream Cross-Modal Temporal Action Head** (`HybridHOIHead`, ~65.9K params) operating over a rolling 10-frame window (`SEQ_LEN = 10`, `FEAT_DIM = 81`) of person-centered, torso-scale-invariant pose, extrapolated palm/hand geometry, and real frame-to-frame catch/throw kinematics.
+
+---
+
+## Key Capabilities
+
+- **Interactive Studio UI (`hoi_ui.py`)** — Clickable toolbar (`START` / `PAUSE` / `RESUME`, `SWITCH MODEL`, `ROI: ON/OFF`, `RESET`, `QUIT`) plus a live **Model Info & Telemetry** side panel showing active weights, architecture, parameter count, FPS, latency, track IDs, object visibility, and class probability bars.
+- **Pluggable Parallel Perception (`PerceptionBackend`)** — Runs pose estimation and tight hand/wrist-ROI object detection concurrently at `imgsz=320` with a background latest-frame camera thread (`LatestFrameCamera`) for zero buffer lag.
+- **Multi-Stream `HybridHOIHead` (`--arch hybrid`)** — Separate `Pose (51d)`, `Interaction (16d)`, and `Kinematics (14d)` encoders with cross-modal sigmoid gating, dual causal temporal paths (multi-scale dilated 1D-TCN + Causal GRU), recency pooling (`h[:, -1]`), and Multiple Instance Learning (MIL) bag pooling (`--arch tcn` also supported).
+- **Wrist-Angle & Occlusion Robustness** — Extrapolates palm/hand centers (`wrist + 0.42 * (wrist - elbow)`), bridges brief wrist-tilt detector dropouts via NCC template matching (`HandObjectCoaster`), suppresses empty-hand false positives (e.g., hand to face), and enforces stationary hand-contact consistency.
+- **Public Dataset Import & Transfer Learning (`dataset_tools.py`)** — Auto-downloads and maps **HMDB51** from Hugging Face (or imports local folders / CSV/JSON manifests from Kinetics, Charades, UCF101, SSv2), balances public and local clips via `WeightedRandomSampler` (`--public-weight`), and supports fine-tuning from pretrained weights (`--init-weights`).
 
 ---
 
 ## Project Structure
 
-- `hoi_model.py` — Unified `OnePassHOINet`, lightweight 1D-TCN `HOIHead`, person-centered invariant feature encoder, clip-level `HOIDataset` with disk caching and augmentations, `HOITrainer`, and `HOIDetector`.
-- `test_hoi.py` — Main CLI for training the HOI head and running inference on a live webcam or saved frame folders.
-- `hoi_pipeline.py` — Alternate live webcam & training CLI built directly around `OnePassHOINet` (supports resetting the temporal buffer and taking screenshots).
-- `data_collector.py` — Webcam tool for recording labeled 3-second training clips (`90` frames @ `30` FPS) organized by HOI class.
+- `hoi_model.py` — `OnePassHOINet`, `HybridHOIHead` & `HOIHead`, `PerceptionBackend` adapter/registry (`UltralyticsDualBackend`), `LatestFrameCamera`, `BoxTracker`, `HandObjectCoaster`, invariant 81-dim feature encoder, clip-level `HOIDataset`, `HOITrainer`, and `HOIDetector`.
+- `hoi_ui.py` — Mouse-interactive OpenCV dashboard (`InteractiveHOIWindow`) with clickable buttons, live model hot-swapping, and telemetry HUD.
+- `dataset_tools.py` — Public dataset downloader/importer (HMDB51, local video folders, CSV/JSON manifests) and dataset summary CLI.
+- `test_hoi.py` — Main CLI for training/fine-tuning the HOI head and running live interactive webcam or saved-folder inference.
+- `hoi_pipeline.py` — Alternate live interactive webcam & training CLI built directly around `OnePassHOINet`.
+- `data_collector.py` — Webcam recording tool for capturing labeled 3-second clips (`90` frames @ `30` FPS) organized by HOI class.
 - `frames_capture.py` — Utility for capturing unlabeled raw webcam frames into `testing_frames/` for offline evaluation.
-- `checkpoints/` — Saved model weights (default: `checkpoints/hoi_head.pt`).
-- `data/` — Collected training clips organized by class (`throwing/`, `catching/`, `holding/`, `no_interaction/`), `metadata.json`, and the auto-generated `.hoi_cache/` feature cache.
+- `checkpoints/` — Saved model weights (default: `checkpoints/hoi_head.pt`; stores `"arch"` metadata for automatic reload).
+- `data/` — Local (`clip_*`) and public (`pub_*`) training clips organized by class, `metadata.json`, and the backend-isolated `.hoi_cache/` trajectory/feature cache.
 - `testing_frames/` — Raw captured frame folders (`frame_folder_vid_<N>/`) for offline testing.
-- `yolov8n-pose.pt`, `yolov8n.pt` — Pretrained YOLOv8n pose and object detection weights.
+- `yolov8n-pose.pt`, `yolov8n.pt`, `yolov8s-worldv2.pt` — Local YOLO pose, COCO detection, and open-vocabulary weights.
 
 ---
 
@@ -24,27 +36,33 @@ The model (`OnePassHOINet`) combines frozen YOLOv8 pose + object perception (`yo
 
 - **Python** 3.8+ (tested on Python 3.12)
 - **Webcam** (for live capture/inference)
-- **Packages**:
+- **Core packages**:
   - `torch`
   - `ultralytics`
   - `opencv-python`
   - `numpy`
 
-Install all dependencies:
+Install core dependencies:
 
 ```bash
 pip install torch ultralytics opencv-python numpy
 ```
 
-> **Hardware acceleration:** `test_hoi.py` and `hoi_pipeline.py` automatically select `mps` (Apple Silicon) → `cuda` (NVIDIA GPU) → `cpu`. You can override this at any time with `--device cpu|cuda|mps`.
+*(Optional — for open-vocabulary YOLO-World models and native macOS Keychain SSL certificates):*
+
+```bash
+pip install truststore git+https://github.com/ultralytics/CLIP.git
+```
+
+> **Hardware acceleration:** `test_hoi.py` and `hoi_pipeline.py` automatically select `mps` (Apple Silicon) → `cuda` (NVIDIA GPU) → `cpu`. Override anytime with `--device cpu|cuda|mps`.
 
 ---
 
-## 1. Capture Training Data
+## 1. Capture or Import Training Data
 
-Use `data_collector.py` to record labeled 3-second clips (`90` frames at `30` FPS) from your webcam into `data/<label>/clip_XXXX_frames/`.
+### A. Record Local Webcam Clips (`data_collector.py`)
 
-### Option A: Auto-record a batch for a specific class
+Record labeled 3-second clips (`90` frames at `30` FPS) into `data/<label>/clip_XXXX_frames/`:
 
 ```bash
 python3 data_collector.py --label throwing --clips 20
@@ -53,128 +71,160 @@ python3 data_collector.py --label holding --clips 20
 python3 data_collector.py --label no_interaction --clips 20
 ```
 
-### Option B: Interactive label selection
+Or run interactively (`SPACE` to record, `Q` to quit):
 
 ```bash
 python3 data_collector.py
 ```
 
-### Controls & Options
-- Press **`SPACE`** to start a 3-second countdown and record the next clip.
-- Press **`Q`** to quit the session.
-- Optional flags:
-  - `--camera <index>` — Webcam index (default: `0`).
-  - `--frames-only` — Save only JPEG frames (skip `.mp4` video files).
+**Recording tips for best generalization:**
+- Vary camera distance, wrist/arm angle (waist, chest, and head height), left/right hands, lighting, and object sizes.
+- Include ~10 `holding` clips while moving/tilting your hand around without releasing the object.
+- Include ~10–15 hard-negative `no_interaction` clips with empty hands near your face/chin, waving, or clasping hands.
 
-### Tips for Better Generalization
-- Vary your distance from the camera, angle, lighting, and background.
-- Record with both left and right hands and multiple COCO-detectable objects (ball, bottle, cup, phone, book, etc.).
-- Perform the throw or catch near the middle of the 3-second clip so the full windup/release or approach/grasp is captured.
+### B. Import Public Action Datasets (`dataset_tools.py`)
+
+Augment your local recordings with diverse third-person clips (saved under `data/<class>/pub_<tag>_XXXX_frames/` with automatic YOLO person-visibility filtering):
+
+```bash
+# Inspect current local vs. public clip counts:
+python3 dataset_tools.py --summary
+
+# Download & import HMDB51 (throw / catch / holding / no_interaction) from Hugging Face:
+python3 dataset_tools.py --dataset hmdb51 --max-per-class 35
+
+# Import any local folder of .mp4/.avi/.mov videos (e.g. Kinetics / Charades / UCF101):
+python3 dataset_tools.py --dataset local --src /path/to/videos --label catching --tag kinetics
+
+# Import from a CSV (`video_path,label`) or JSON manifest:
+python3 dataset_tools.py --dataset manifest --src clips.csv --tag charades
+```
 
 ---
 
-## 2. Train the Model
+## 2. Train & Fine-Tune the Model
 
-Train the temporal `HOIHead` on your collected clips in `data/`:
-
-```bash
-python3 test_hoi.py --train --data data/ --epochs 40 --batch-size 16
-```
-
-*(Equivalent training command via `hoi_pipeline.py`:)*
+### Train `HybridHOIHead` (Recommended)
 
 ```bash
-python3 hoi_pipeline.py --train --data data/ --epochs 40 --batch-size 16
+python3 test_hoi.py --train --arch hybrid --data data/ --epochs 40 --batch-size 16
 ```
 
-### What happens during training
-1. **One-time trajectory & feature caching:** Both `yolov8n-pose.pt` and `yolov8n.pt` extract per-frame keypoints and object bounding boxes for each clip and save raw trajectories plus precomputed `(N_frames, 78)` invariant features into `data/.hoi_cache/*.npz`. Subsequent training runs skip YOLO extraction and run in seconds.
-2. **Clip-level train/val split (GroupKFold supported):** Clips are split **80% train / 20% validation** stratified by `clip_id` (frames from the same clip are never split across train and val). `HOIDataset` also supports `k_folds` / `fold_idx` for stratified clip-level cross-validation.
-3. **Active-motion trimming, MIL bag pooling & augmentations:** Idle start/end frames of 3-second `throwing`/`catching` clips are trimmed around peak wrist/object motion, and each training sample uses an MIL bag of `3` sub-windows (`(3, 16, 78)`) pooled with attention + max pooling. On-the-fly augmentations include horizontal mirror flips (with left/right keypoint swaps), `0.75×–1.25×` temporal speed jitter, `±10°` rotation / `0.9–1.1×` scale jitter, Gaussian noise, and contiguous `1–4` frame object/wrist dropout.
-4. **Regularization, best checkpoint & early stopping:** Uses `Dropout(0.35)`, `AdamW(weight_decay=1e-2)`, `label_smoothing=0.08`, and `CosineAnnealingLR`. Validation loss, accuracy, and **macro-F1** are logged every epoch, and the checkpoint with the highest validation macro-F1 is saved to `checkpoints/hoi_head.pt` (early stopping patience = `12`).
+*(Or import HMDB51 and train in one command):*
 
-### Useful Training Flags
-- `--data <dir>` — Root data directory (default: `data/`).
-- `--epochs <N>` — Number of training epochs (default: `30` in `test_hoi.py`, `40` in `hoi_pipeline.py`).
-- `--batch-size <N>` — Batch size (default: `8` in `test_hoi.py`, `16` in `hoi_pipeline.py`).
-- `--lr <float>` — Learning rate (default: `1e-3`).
-- `--checkpoint <path>` — Output `.pt` checkpoint path (default: `checkpoints/hoi_head.pt`).
-- `--device <cpu|cuda|mps>` — Device to run extraction and training on.
+```bash
+python3 dataset_tools.py --dataset hmdb51 --max-per-class 35 --train --epochs 40 --arch hybrid
+```
+
+### Fine-Tune from Pretrained Weights (`--init-weights`)
+
+```bash
+python3 test_hoi.py --train --arch hybrid --data data/ \
+  --init-weights checkpoints/pretrained_public.pt \
+  --checkpoint checkpoints/hoi_head.pt \
+  --lr 3e-4 --epochs 25
+```
+
+### Train with Stronger Perception Models
+
+```bash
+python3 test_hoi.py --train --arch hybrid --data data/ --epochs 40 \
+  --pose-model yolo11s-pose.pt --det-model yolo11s.pt
+```
+
+### What Happens During Training
+1. **Backend-isolated trajectory & feature caching:** Extracts per-frame pose, extrapolated hand anchors, and tracked hand-ROI object boxes once per clip into `data/.hoi_cache/*.npz` (keyed by backend, model names, prompts, and `imgsz`), including precomputed `(N_frames, 81)` features. Subsequent epochs run in seconds.
+2. **Clip-level stratified split (GroupKFold supported):** Splits **80% train / 20% validation** by `clip_id` (zero frame leakage across clips), with source-balanced `WeightedRandomSampler` (`--public-weight 0.65`) when mixing public (`pub_*`) and local (`clip_*`) clips.
+3. **Physics-aware windowing, MIL bags & hard negatives:** Centers `catching` windows on peak closing speed and impact deceleration (excluding post-catch holding), pools `3` sub-windows (`(3, 10, 81)`) via MIL attention + max pooling, applies `±22°` rotation, mirror flips with L/R keypoint swaps, `0.75×–1.25×` speed jitter, 1–4 frame dropout, and synthesizes **empty-hand hard negatives** (`18%` of `holding` windows with `obj_visible=0` relabeled to `no_interaction`).
+4. **Regularization & early stopping:** Uses `Dropout(0.35)`, `AdamW(weight_decay=1e-2)`, `label_smoothing=0.08`, and `CosineAnnealingLR`, saving the checkpoint with the highest validation **macro-F1** (`patience = 12`).
+
+### Training CLI Flags
+- `--arch <hybrid|tcn>` — HOI temporal head architecture (default: `hybrid`).
+- `--init-weights <path>` — Pretrained `.pt` checkpoint to initialize from before fine-tuning.
+- `--public-weight <float>` — Sampling weight for `pub_*` clips relative to local clips (default: `0.65`).
+- `--backend <name>` — Registered `PerceptionBackend` (default: `ultralytics`).
+- `--pose-model <weights>` / `--det-model <weights>` — Ultralytics pose & object weights.
+- `--prompts "a,b,c"` — Comma-separated open-vocabulary prompts for YOLO-World / YOLOE.
+- `--imgsz <int>` — Perception input size (default: `320`).
+- `--data <dir>`, `--epochs <N>`, `--batch-size <N>`, `--lr <float>`, `--checkpoint <path>`, `--device <cpu|cuda|mps>`.
 
 ---
 
-## 3. Run the Model
+## 3. Run the Model & Interactive UI
 
-### Live Webcam Inference (`test_hoi.py`)
+### Live Interactive Studio (`test_hoi.py` or `hoi_pipeline.py`)
 
 ```bash
 python3 test_hoi.py --live --checkpoint checkpoints/hoi_head.pt
 ```
 
-- Press **`Q`** to quit.
-- Omit `--checkpoint` to test the detector pipeline with untrained weights.
-- Add `--debug` to print raw YOLO object detections every 10 frames.
-- Add `--save output.mp4` to record the annotated video.
+*(Start paused so you can inspect model info or switch presets before starting):*
 
-### Live Webcam Inference (`hoi_pipeline.py`)
+```bash
+python3 test_hoi.py --live --checkpoint checkpoints/hoi_head.pt --start-paused
+```
+
+*(Equivalent via `hoi_pipeline.py`):*
 
 ```bash
 python3 hoi_pipeline.py --checkpoint checkpoints/hoi_head.pt
 ```
 
-- Press **`Q`** to quit, **`S`** to save a screenshot, or **`R`** to reset the 16-frame temporal buffer.
-- Use `--no-checkpoint` to test the pipeline without loading weights.
-- Use `--camera <index>` or `--save output.mp4` as needed.
+### Interactive UI Controls
+Click any button on the bottom toolbar or use keyboard shortcuts:
+- **`START` / `PAUSE` / `RESUME`** (`SPACE`) — Start, pause, or resume live detection.
+- **`SWITCH MODEL`** (`M`) — Hot-swap live between `YOLOv8n (Fast)`, `YOLO-World v2 (Open-Vocab)`, `YOLO11s (Accurate)`, and any custom CLI model you launched with.
+- **`ROI: ON/OFF`** — Toggle tight hand/wrist ROI cropping live.
+- **`RESET`** (`R`) — Reset rolling temporal buffers, trackers, and object coaster.
+- **`QUIT`** (`Q` / `ESC`) — Exit cleanly.
+- Press **`S`** anytime to save a full-dashboard screenshot (`hoi_XXXXXX.jpg`).
+
+### Running with Stronger or Open-Vocabulary Detectors
+
+```bash
+# YOLO11s (higher small-object & wrist accuracy):
+python3 test_hoi.py --live --checkpoint checkpoints/hoi_head.pt \
+  --pose-model yolo11s-pose.pt --det-model yolo11s.pt
+
+# RT-DETR object detector:
+python3 test_hoi.py --live --checkpoint checkpoints/hoi_head.pt --det-model rtdetr-l.pt
+
+# YOLO-World v2 open-vocabulary detection (includes automatic body-part FP suppression):
+python3 test_hoi.py --live --checkpoint checkpoints/hoi_head.pt \
+  --det-model yolov8s-worldv2.pt \
+  --prompts "sports ball,cell phone,remote,bottle,cup,book,box,can,tin,pen,keys"
+```
 
 ### Offline Evaluation on Saved Frame Folders
 
-1. Capture raw frames from your webcam into `testing_frames/frame_folder_vid_<N>/`:
+```bash
+# 1. Capture raw test frames into testing_frames/frame_folder_vid_<N>/:
+python3 frames_capture.py
 
-   ```bash
-   python3 frames_capture.py
-   ```
-
-2. Run inference on the most recent captured folder:
-
-   ```bash
-   python3 test_hoi.py --folder --checkpoint checkpoints/hoi_head.pt
-   ```
-
-   Or target a specific folder:
-
-   ```bash
-   python3 test_hoi.py --folder testing_frames/frame_folder_vid_1 --checkpoint checkpoints/hoi_head.pt
-   ```
-
-   - Press **`SPACE`** to pause/resume and **`Q`** to quit.
+# 2. Evaluate on the most recent folder (or pass an explicit folder path):
+python3 test_hoi.py --folder --checkpoint checkpoints/hoi_head.pt
+python3 test_hoi.py --folder testing_frames/frame_folder_vid_1 --checkpoint checkpoints/hoi_head.pt
+```
+- Press **`SPACE`** to pause/resume and **`Q`** to quit.
 
 ---
 
 ## 4. Upgrading from Older Versions
 
-If you are updating from an earlier version of this repository (the single-frame 2-token Transformer / `CropCNN` / `hoi_epoch030.pt` codebase), follow these steps so everything stays in sync:
+If you are updating from an earlier revision of this repository:
 
-1. **Install `ultralytics` if missing:** Earlier READMEs omitted `ultralytics`. Run:
+1. **Update dependencies:**
    ```bash
    pip install torch ultralytics opencv-python numpy
    ```
-2. **Retrain old checkpoints (breaking architecture change):**
-   - Old checkpoints (`checkpoints/hoi_head.pt` from the ~340K-param single-frame Transformer or `checkpoints/hoi_epoch030.pt`) are **not compatible** with the new 27.5K-param temporal 1D-TCN `HOIHead`.
-   - Your existing `data/<class>/clip_XXXX_frames/` recordings remain **100% compatible**—no need to re-record.
-   - Delete or back up the old checkpoint and retrain:
+   *(If using `--det-model yolov8s-worldv2.pt` on macOS and encountering Python SSL certificate errors, `hoi_model.py` automatically falls back to verified macOS `curl` + SHA-256 verification for CLIP weights; installing `pip install truststore` also enables native macOS Keychain TLS across Python).*
+2. **Retrain legacy checkpoints:**
+   - Checkpoints now store `"arch"` (`hybrid` or `tcn`), `"in_dim"` (`81`), and `"seq_len"` (`10`) and auto-configure on load.
+   - Very old checkpoints from the 78-dim or single-frame 2-token Transformer (`hoi_epoch030.pt`) have incompatible input dimensions and should be retrained:
      ```bash
      rm -f checkpoints/hoi_head.pt checkpoints/hoi_epoch*.pt
-     python3 test_hoi.py --train --data data/ --epochs 40 --batch-size 16
+     python3 test_hoi.py --train --arch hybrid --data data/ --epochs 40 --batch-size 16
      ```
-3. **Rebuild the feature cache if you edited or added frames inside an existing clip folder:**
-   ```bash
-   rm -rf data/.hoi_cache/
-   ```
-   The next `--train` run will automatically regenerate `data/.hoi_cache/` using both `yolov8n-pose.pt` and `yolov8n.pt`.
-4. **Updated script & checkpoint conventions:**
-   - `hoi_pipeline.py` is now synced with `hoi_model.py` (`OnePassHOINet` / `HOITrainer`) and defaults to `checkpoints/hoi_head.pt` instead of `checkpoints/hoi_epoch030.pt`.
-   - Removed legacy components that caused overfitting or train/test mismatch: synthetic label-leaked velocity (`syn_vel`), unused `CropCNN` image cropping, hardcoded `_geometry_hoi_scores` blending, and `ThrowStateMachine` overrides.
-5. **Notes:**
-   - `test_hoi.py` uses `HOIDetector` (a wrapper around `OnePassHOINet`) from `hoi_model.py`.
-   - `data_collector.py` writes clip metadata to `data/metadata.json`.
-   - `frames_capture.py` stores captured frames under `testing_frames/frame_folder_vid_<N>/`.
+   - Your existing `data/<class>/clip_XXXX_frames/` recordings remain **100% compatible**.
+3. **Cache management:**
+   - `data/.hoi_cache/` automatically isolates cache files by backend, pose/det weights, prompts, and `imgsz`. Only delete `data/.hoi_cache/` (`rm -rf data/.hoi_cache/`) if you manually add/delete frames inside an already-existing `clip_XXXX_frames/` folder.

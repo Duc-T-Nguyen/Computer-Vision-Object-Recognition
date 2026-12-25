@@ -36,6 +36,7 @@ from hoi_model import (
     HOIDetector, LatestFrameCamera, draw_results, train_hoi_head,
     HOI_CLASSES, HOIDataset,
 )
+from hoi_ui import InteractiveHOIWindow
 
 
 # ─────────────────────────────────────────────────────────────
@@ -55,45 +56,54 @@ class FPS:
 # ─────────────────────────────────────────────────────────────
 # Live webcam
 # ─────────────────────────────────────────────────────────────
-def run_live(detector, save_path=None):
+def run_live(detector, save_path=None, start_paused=False, pose_model="yolov8n-pose.pt", det_model="yolov8n.pt", det_prompts=None, imgsz=320):
     """
-    Live webcam inference using a background latest-frame grabber thread
-    (eliminates OpenCV frame-buffer lag). Press Q to quit.
+    Interactive live webcam UI with clickable START/PAUSE/RESUME, SWITCH MODEL,
+    ROI toggle, RESET, QUIT buttons, and live Model Info side panel.
     """
-    cam = LatestFrameCamera(camera_idx=0, width=650, height=480, fps=30)
+    cam = LatestFrameCamera(camera_idx=0, width=640, height=480, fps=30)
+    ui = InteractiveHOIWindow(window_name="HOI Live Studio", start_running=(not start_paused))
+    ui.ensure_initial_preset(pose_model, det_model, prompts=det_prompts, imgsz=imgsz)
+    ui.attach()
 
     writer = None
-    if save_path:
-        writer = cv2.VideoWriter(save_path,
-                                 cv2.VideoWriter_fourcc(*"mp4v"),
-                                 15, (650, 480))
-
     fps    = FPS()
     events = []
-    print("[Live] Running (latest-frame thread + parallel YOLO @ 320) — press Q to quit")
+    last_frame  = np.zeros((480, 640, 3), dtype=np.uint8)
+    last_result = None
+    fidx = 0
+    print("[Live] Interactive UI running — click buttons or press SPACE: pause/resume | M: switch model | R: reset | S: screenshot | Q: quit")
 
     try:
-        while True:
+        while not ui.should_quit:
             ret, frame = cam.read()
-            if not ret or frame is None:
-                time.sleep(0.005)
-                continue
+            if ret and frame is not None:
+                if frame.shape[:2] != (480, 640):
+                    frame = cv2.resize(frame, (640, 480))
+                last_frame = frame
 
-            result    = detector.predict(frame, debug=getattr(args,'debug',False))
-            fps.tick()
-            annotated = draw_results(frame, result, fps.fps)
+            if ui.running and ret and frame is not None:
+                fidx += 1
+                last_result = detector.predict(last_frame, debug=getattr(args, 'debug', False))
+                fps.tick()
+                if last_result.hoi_class != "no_interaction":
+                    events.append(last_result.hoi_class)
 
-            cv2.putText(annotated, "Press Q to quit.",
-                        (10, annotated.shape[0]-10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,0), 1, cv2.LINE_AA)
-            cv2.imshow("HOI Live", annotated)
-            if writer: writer.write(annotated)
+            canvas = ui.render(last_frame, last_result, detector.model_info(), fps.fps if ui.running else 0.0)
+            if save_path and writer is None:
+                ch, cw = canvas.shape[:2]
+                writer = cv2.VideoWriter(save_path, cv2.VideoWriter_fourcc(*"mp4v"), 15, (cw, ch))
+            if writer:
+                writer.write(canvas)
 
-            if result.hoi_class != "no_interaction":
-                events.append(result.hoi_class)
-
-            if cv2.waitKey(1) & 0xFF == ord('q'):
-                break
+            cv2.imshow(ui.window_name, canvas)
+            key = cv2.waitKey(1 if ui.running else 25) & 0xFF
+            ev = ui.handle_actions(detector, key=key)
+            if ev == "screenshot":
+                fn = f"hoi_{fidx:06d}.jpg"
+                cv2.imwrite(fn, canvas)
+                ui.set_status(f"Saved {fn}", frames=35)
+                print(f"[Live] Screenshot → {fn}")
     finally:
         cam.release()
         if writer: writer.release()
@@ -211,6 +221,14 @@ def parse_args():
                    help="Comma-separated open-vocab object prompts for YOLO-World/YOLOE")
     p.add_argument("--imgsz",      type=int,   default=320,
                    help="Inference image size for pose/object perception (default: 320)")
+    p.add_argument("--arch",       default="hybrid", choices=["hybrid", "tcn"],
+                   help="HOI temporal head architecture: hybrid (Multi-Stream TCN+GRU) or tcn")
+    p.add_argument("--init-weights", default=None, dest="init_weights",
+                   help="Pretrained HOI head .pt checkpoint to fine-tune from during --train")
+    p.add_argument("--public-weight", type=float, default=0.65, dest="public_weight",
+                   help="Sampling weight for public dataset clips (`pub_*`) relative to local clips (1.0)")
+    p.add_argument("--start-paused", action="store_true", dest="start_paused",
+                   help="Open live UI paused so you can click START when ready")
     # Auto-select best device: MPS (Apple M-series) > CUDA > CPU
     _best_device = (
         "mps"  if torch.backends.mps.is_available() else
@@ -246,6 +264,9 @@ if __name__ == "__main__":
             yolo_det_path=args.det_model,
             det_prompts=det_prompts,
             imgsz=args.imgsz,
+            hoi_arch=args.arch,
+            init_weights=args.init_weights,
+            public_weight=args.public_weight,
         )
     else:
         # Load detector (YOLO always works, HOI head optional)
@@ -256,6 +277,7 @@ if __name__ == "__main__":
             yolo_det_path=args.det_model,
             det_prompts=det_prompts,
             imgsz=args.imgsz,
+            hoi_arch=args.arch,
             conf=args.conf,
             device=args.device,
         )
@@ -263,5 +285,13 @@ if __name__ == "__main__":
         if args.folder is not None:
             run_folder(detector, folder_path=args.folder, save_path=args.save)
         else:
-            # Default = live
-            run_live(detector, save_path=args.save)
+            # Default = live interactive UI
+            run_live(
+                detector,
+                save_path=args.save,
+                start_paused=args.start_paused,
+                pose_model=args.pose_model,
+                det_model=args.det_model,
+                det_prompts=det_prompts,
+                imgsz=args.imgsz,
+            )
