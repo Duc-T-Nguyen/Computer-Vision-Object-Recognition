@@ -20,21 +20,32 @@ from hoi_model import COLORS, DEFAULT_OPEN_VOCAB_PROMPTS, HOI_CLASSES, HOIResult
 # Built-in perception model presets for one-click live switching
 DEFAULT_MODEL_PRESETS: List[dict] = [
     {
-        "label": "YOLOv8n (Fast)",
+        "label": "YOLOv8n (Fast 2-Pass)",
+        "backend_name": "ultralytics",
         "pose_model": "yolov8n-pose.pt",
         "det_model": "yolov8n.pt",
         "prompts": None,
         "imgsz": 320,
     },
     {
+        "label": "True 1-Pass (Shared Neck)",
+        "backend_name": "onepass",
+        "pose_model": "yolov8n-pose.pt",
+        "det_model": "checkpoints/onepass_obj_head.pt",
+        "prompts": None,
+        "imgsz": 320,
+    },
+    {
         "label": "YOLO-World v2 (Open-Vocab)",
+        "backend_name": "ultralytics",
         "pose_model": "yolov8n-pose.pt",
         "det_model": "yolov8s-worldv2.pt",
         "prompts": list(DEFAULT_OPEN_VOCAB_PROMPTS),
         "imgsz": 320,
     },
     {
-        "label": "YOLO11s (Accurate)",
+        "label": "YOLO11s (Accurate 2-Pass)",
+        "backend_name": "ultralytics",
         "pose_model": "yolo11s-pose.pt",
         "det_model": "yolo11s.pt",
         "prompts": None,
@@ -92,17 +103,22 @@ class InteractiveHOIWindow:
         det_model: str,
         prompts: Optional[List[str]] = None,
         imgsz: int = 320,
+        backend_name: str = "ultralytics",
     ):
         """Ensure the CLI-configured model is preset 0 and selected."""
         for i, p in enumerate(self.presets):
-            if p["pose_model"] == pose_model and p["det_model"] == det_model:
+            p_bname = p.get("backend_name", "ultralytics")
+            if p_bname == backend_name and p["pose_model"] == pose_model and (
+                p["det_model"] == det_model or backend_name == "onepass"
+            ):
                 if prompts is not None:
                     p["prompts"] = list(prompts)
                 p["imgsz"] = imgsz
                 self.preset_idx = i
                 return
         custom = {
-            "label": f"Custom ({det_model})",
+            "label": f"Custom ({backend_name}:{det_model})",
+            "backend_name": backend_name,
             "pose_model": pose_model,
             "det_model": det_model,
             "prompts": list(prompts) if prompts else None,
@@ -264,13 +280,15 @@ class InteractiveHOIWindow:
         y += 18
 
         preset_lbl = self.current_preset()["label"]
+        vid_flag = " +Vid" if info.get("video_stream") else ""
         rows = [
             ("Preset", preset_lbl),
+            ("Backend", f"{info.get('backend_name', 'ultralytics')}{vid_flag}"),
             ("Pose", info.get("pose_model", "-")),
             ("Detector", info.get("det_model", "-")),
             ("HOI Head", f"{info.get('hoi_arch', 'hybrid').upper()} ({info.get('hoi_params', 0)/1000:.1f}K)"),
             ("Checkpoint", info.get("checkpoint", "untrained")),
-            ("Window", f"T={info.get('seq_len', 10)}  F={info.get('feat_dim', 81)}"),
+            ("Window", f"T={info.get('seq_len', 10)}  F={info.get('feat_dim', 125)}"),
             ("Runtime", f"{info.get('device', 'cpu')} | sz={info.get('imgsz', 320)} | ROI={'ON' if info.get('roi_crop', True) else 'OFF'}"),
         ]
         if info.get("prompts"):
@@ -410,6 +428,7 @@ class InteractiveHOIWindow:
                         det_model=preset["det_model"],
                         det_prompts=preset.get("prompts"),
                         imgsz=preset.get("imgsz", 320),
+                        backend_name=preset.get("backend_name", "ultralytics"),
                     )
                     self.set_status(f"Active: {preset['label']}", frames=50)
                 except Exception as e:

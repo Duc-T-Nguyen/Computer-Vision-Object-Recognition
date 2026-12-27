@@ -56,14 +56,14 @@ class FPS:
 # ─────────────────────────────────────────────────────────────
 # Live webcam
 # ─────────────────────────────────────────────────────────────
-def run_live(detector, save_path=None, start_paused=False, pose_model="yolov8n-pose.pt", det_model="yolov8n.pt", det_prompts=None, imgsz=320):
+def run_live(detector, save_path=None, start_paused=False, pose_model="yolov8n-pose.pt", det_model="yolov8n.pt", det_prompts=None, imgsz=320, backend_name="ultralytics"):
     """
     Interactive live webcam UI with clickable START/PAUSE/RESUME, SWITCH MODEL,
     ROI toggle, RESET, QUIT buttons, and live Model Info side panel.
     """
     cam = LatestFrameCamera(camera_idx=0, width=640, height=480, fps=30)
     ui = InteractiveHOIWindow(window_name="HOI Live Studio", start_running=(not start_paused))
-    ui.ensure_initial_preset(pose_model, det_model, prompts=det_prompts, imgsz=imgsz)
+    ui.ensure_initial_preset(pose_model, det_model, prompts=det_prompts, imgsz=imgsz, backend_name=backend_name)
     ui.attach()
 
     writer = None
@@ -221,8 +221,10 @@ def parse_args():
                    help="Comma-separated open-vocab object prompts for YOLO-World/YOLOE")
     p.add_argument("--imgsz",      type=int,   default=320,
                    help="Inference image size for pose/object perception (default: 320)")
-    p.add_argument("--arch",       default="hybrid", choices=["hybrid", "tcn"],
-                   help="HOI temporal head architecture: hybrid (Multi-Stream TCN+GRU) or tcn")
+    p.add_argument("--arch",       default="hybrid", choices=["hybrid", "query_hoi", "tcn"],
+                   help="HOI temporal head architecture: hybrid (4-stream TCN+GRU), query_hoi (DETR-style Query Transformer), or tcn")
+    p.add_argument("--video-stream", action="store_true", dest="video_stream",
+                   help="Enable causal MobileNetV3-TSM streaming video appearance branch alongside RoIAlign")
     p.add_argument("--init-weights", default=None, dest="init_weights",
                    help="Pretrained HOI head .pt checkpoint to fine-tune from during --train")
     p.add_argument("--public-weight", type=float, default=0.65, dest="public_weight",
@@ -278,6 +280,7 @@ if __name__ == "__main__":
             det_prompts=det_prompts,
             imgsz=args.imgsz,
             hoi_arch=args.arch,
+            use_video_stream=args.video_stream,
             conf=args.conf,
             device=args.device,
         )
@@ -294,4 +297,5 @@ if __name__ == "__main__":
                 det_model=args.det_model,
                 det_prompts=det_prompts,
                 imgsz=args.imgsz,
+                backend_name=args.backend,
             )

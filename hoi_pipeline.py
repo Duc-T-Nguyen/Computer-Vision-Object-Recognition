@@ -90,6 +90,7 @@ def run_live(args):
         det_prompts=prompts,
         imgsz=args.imgsz,
         hoi_arch=args.arch,
+        use_video_stream=args.video_stream,
         device=device,
     ).to(device)
     model_summary(model.head)
@@ -104,10 +105,10 @@ def run_live(args):
 
     cam = LatestFrameCamera(camera_idx=args.camera, width=W, height=H, fps=30)
     ui = InteractiveHOIWindow(
-        window_name="HOI — OnePassHOINet Studio",
+        window_name="HOI - OnePassHOINet Studio",
         start_running=(not args.start_paused),
     )
-    ui.ensure_initial_preset(args.pose_model, args.det_model, prompts=prompts, imgsz=args.imgsz)
+    ui.ensure_initial_preset(args.pose_model, args.det_model, prompts=prompts, imgsz=args.imgsz, backend_name=args.backend)
     ui.attach()
 
     writer = None
@@ -201,8 +202,10 @@ def parse_args():
                    help="Comma-separated open-vocab object prompts for YOLO-World/YOLOE")
     p.add_argument("--imgsz", type=int, default=320,
                    help="Inference image size for pose/object perception (default: 320)")
-    p.add_argument("--arch", default="hybrid", choices=["hybrid", "tcn"],
-                   help="HOI head architecture: hybrid (Multi-Stream TCN+GRU) or tcn")
+    p.add_argument("--arch", default="hybrid", choices=["hybrid", "query_hoi", "tcn"],
+                   help="HOI head architecture: hybrid (4-stream TCN+GRU), query_hoi (DETR-style Query Transformer), or tcn")
+    p.add_argument("--video-stream", action="store_true", dest="video_stream",
+                   help="Enable causal MobileNetV3-TSM streaming video branch alongside RoIAlign")
     p.add_argument("--init-weights", default=None, dest="init_weights",
                    help="Pretrained HOI head .pt checkpoint to fine-tune from during --train")
     p.add_argument("--public-weight", type=float, default=0.65, dest="public_weight",

@@ -74,19 +74,22 @@ def record_clip(
     n_frames   = int(CLIP_SECS * FPS)
     saved      = 0
     timestamps = []
+    act_start  = None
+    act_end    = None
 
     print(f"\n  [Rec] Recording '{label}' clip {clip_id:04d} "
-          f"({CLIP_SECS}s / {n_frames} frames)…")
+          f"({CLIP_SECS}s / {n_frames} frames)...")
+    print("  [Rec] Optional: press '[' at action start and ']' at action end (or 'a' to toggle) to save intervals.json")
 
     # Countdown
     for i in range(3, 0, -1):
         ok, f = cap.read()
         if ok and f is not None:
             f = cv2.resize(f, (W, H))
-            cv2.putText(f, f"Starting in {i}…", (180, 240),
+            cv2.putText(f, f"Starting in {i}...", (180, 240),
                         cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0,0,255), 3, cv2.LINE_AA)
-            cv2.putText(f, f"Label: {label}", (10, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,0), 2)
+            cv2.putText(f, f"Label: {label} (keys: [ start | ] end | a toggle)", (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0,255,0), 2)
             cv2.imshow("Data Collector", f)
         cv2.waitKey(1000)
 
@@ -102,10 +105,15 @@ def record_clip(
         progress = fi / n_frames
         bar_w    = int(progress * W)
         display  = frame.copy()
-        cv2.rectangle(display, (0, H-8), (bar_w, H), (0,200,0), -1)
+        is_marked = (act_start is not None) and (act_end is None or fi <= act_end)
+        bar_col  = (0, 180, 255) if is_marked else (0, 200, 0)
+        cv2.rectangle(display, (0, H-8), (bar_w, H), bar_col, -1)
+        iv_txt = ""
+        if act_start is not None:
+            iv_txt = f"  IV=[{act_start}..{act_end if act_end is not None else fi}]"
         cv2.putText(display,
-                    f"RECORDING: {label}  [{fi+1}/{n_frames}]",
-                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0,255,0), 2)
+                    f"RECORDING: {label}  [{fi+1}/{n_frames}]{iv_txt}",
+                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, bar_col, 2)
         cv2.imshow("Data Collector", display)
 
         # Save
@@ -117,11 +125,43 @@ def record_clip(
         timestamps.append(time.monotonic() - t_start)
         saved += 1
 
-        if cv2.waitKey(1) & 0xFF == ord("q"):
+        k = cv2.waitKey(1) & 0xFF
+        if k == ord("q"):
             break
+        elif k == ord("["):
+            act_start = fi
+            act_end = None
+        elif k == ord("]"):
+            if act_start is None:
+                act_start = 0
+            act_end = fi
+        elif k == ord("a"):
+            if act_start is None:
+                act_start = fi
+            elif act_end is None:
+                act_end = fi
 
     if writer:
         writer.release()
+
+    intervals_saved = None
+    if act_start is not None and saved > 0:
+        s_idx = max(0, min(act_start, saved - 1))
+        e_idx = max(s_idx, min(act_end if act_end is not None else (saved - 1), saved - 1))
+        iv_payload = {
+            "source": "live_marked",
+            "n_frames": saved,
+            "intervals": [{"start": int(s_idx), "end": int(e_idx), "label": label}],
+        }
+        if s_idx > 0:
+            iv_payload["intervals"].insert(0, {"start": 0, "end": int(s_idx - 1), "label": "no_interaction"})
+        if e_idx < saved - 1:
+            after_lbl = "holding" if label == "catching" else "no_interaction"
+            iv_payload["intervals"].append({"start": int(e_idx + 1), "end": int(saved - 1), "label": after_lbl})
+        iv_path = frames_dir / "intervals.json"
+        iv_path.write_text(json.dumps(iv_payload, indent=2))
+        intervals_saved = iv_payload["intervals"]
+        print(f"  [Rec] Saved frame intervals -> {iv_path} ({s_idx}..{e_idx})")
 
     meta = {
         "label":       label,
@@ -129,12 +169,13 @@ def record_clip(
         "clip_path":   str(clip_path) if not frames_only else None,
         "frames_dir":  str(frames_dir),
         "n_frames":    saved,
+        "intervals":   intervals_saved,
         "duration_s":  round(time.monotonic() - t_start, 2),
         "recorded_at": datetime.utcnow().isoformat(),
         "resolution":  [W, H],
         "fps":         FPS,
     }
-    print(f"  [Rec] Saved {saved} frames → {frames_dir}")
+    print(f"  [Rec] Saved {saved} frames -> {frames_dir}")
     return meta
 
 
