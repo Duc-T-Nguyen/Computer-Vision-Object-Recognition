@@ -32,7 +32,11 @@ This repository provides a high-fidelity, multi-architecture HOI system supporti
 
 ### 4. Multi-Frame VLM Teacher & Causal Streaming Video Branch ("Other Models")
 - **Multi-Frame GLM VLM Auto-Labeler & Evaluator (`zai_hoi.py`)** — Builds a chronological **2x3 (6-frame) temporal contact sheet** per clip and queries `glm-4.6v` via `ZAI_API_KEY` with structured JSON output (`clip_label`, `confidence`, `active_panels`, `object_seen`) to auto-audit labels and write VLM-verified `intervals.json` (`--auto-label`) or benchmark `testing_frames/` (`--eval-dir`).
-- **MoViNet-Style Causal Streaming Video Branch (`--video-stream`, `StreamingVideoBranch`)** — Lightweight `mobilenet_v3_small` backbone augmented with causal **Temporal Shift Module (TSM)** rolling frame buffers over the person-hand crop, fusing pixel-level motion blur and hand-object deformation directly into the 32-dim visual stream.
+- **MoViNet-Style Async Causal Streaming Video Branch (`--video-stream`, `StreamingVideoBranch`)** — Lightweight `mobilenet_v3_small` backbone augmented with causal **Temporal Shift Module (TSM)** rolling buffers running in a **non-blocking background thread** (1-slot latest-crop inbox, zero main-loop stall; auto-placed on CPU when main perception runs on Apple MPS to avoid Metal contention, or on its own CUDA stream on NVIDIA GPUs).
+- **Device-Aware Parallelism, Benchmarked Image Sizing, & Preallocated Tensor Reuse**:
+  - **Device-Aware Thread Parallelism (`--parallel auto|on|off`)**: Automatically uses 2-thread CPU parallelism on `cpu`, dedicated `torch.cuda.Stream`s on `cuda`, and serial execution on Apple `mps` (preventing MPSGraph multi-thread command-queue stalls).
+  - **Benchmarked Image Sizing (`--imgsz auto` or `--benchmark-imgsz --target-fps 25`)**: Benchmarks candidate resolutions (`192, 256, 320, 416`) on your active hardware and automatically picks the highest resolution meeting your target FPS budget.
+  - **Zero-Allocation Hot Path**: Preallocates and reuses sequence, RoIAlign, pairwise-scorer, and video-branch input/normalization tensors across frames.
 
 ### 5. Interactive Studio UI (`hoi_ui.py`)
 - Clickable bottom toolbar (`START` / `PAUSE` / `RESUME`, `SWITCH MODEL`, `ROI: ON/OFF`, `RESET`, `QUIT`) and live **Model Info & Telemetry** side panel (`Backend`, `Preset`, `Pose`, `Detector`, `HOI Head`, `Window T=10 F=125`, `Runtime`, `FPS`, `latency_ms`, tracked IDs, object visibility bar, and live class probability bars).
@@ -171,10 +175,13 @@ python3 dataset_tools.py --export onnx --pose-model yolov8n-pose.pt --det-model 
 
 ## 3. Run Inference & Interactive Studio UI
 
-### A. Standard Two-Pass Parallel Inference
+### A. Standard Two-Pass Parallel Inference (with Auto-Benchmarked `imgsz`)
 
 ```bash
 python3 test_hoi.py --live --checkpoint checkpoints/hoi_head.pt
+
+# Auto-benchmark imgsz (192/256/320/416) for >= 25 FPS on your device:
+python3 test_hoi.py --live --checkpoint checkpoints/hoi_head.pt --imgsz auto --target-fps 25
 ```
 
 ### B. True Single-Backbone One-Pass Inference (`--backend onepass`)

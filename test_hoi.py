@@ -219,8 +219,14 @@ def parse_args():
                    help="Object detector weights (e.g. yolov8n.pt, yolo11s.pt, rtdetr-l.pt, yolov8s-worldv2.pt)")
     p.add_argument("--prompts",    default=None,
                    help="Comma-separated open-vocab object prompts for YOLO-World/YOLOE")
-    p.add_argument("--imgsz",      type=int,   default=320,
-                   help="Inference image size for pose/object perception (default: 320)")
+    p.add_argument("--imgsz",      default="320",
+                   help="Inference image size (int like 320, or 'auto' to benchmark & pick best)")
+    p.add_argument("--benchmark-imgsz", action="store_true", dest="benchmark_imgsz",
+                   help="Benchmark candidate imgsz values (192,256,320,416) and pick highest meeting --target-fps")
+    p.add_argument("--target-fps", type=float, default=25.0, dest="target_fps",
+                   help="Target FPS budget used when --imgsz auto or --benchmark-imgsz is enabled (default: 25.0)")
+    p.add_argument("--parallel",   default="auto", choices=["auto", "on", "off"],
+                   help="Thread/stream parallelism for dual perception: auto (device-aware), on, or off")
     p.add_argument("--arch",       default="hybrid", choices=["hybrid", "query_hoi", "tcn"],
                    help="HOI temporal head architecture: hybrid (4-stream TCN+GRU), query_hoi (DETR-style Query Transformer), or tcn")
     p.add_argument("--video-stream", action="store_true", dest="video_stream",
@@ -251,6 +257,9 @@ if __name__ == "__main__":
         [s.strip() for s in args.prompts.split(",") if s.strip()]
         if args.prompts else None
     )
+    auto_bench = args.benchmark_imgsz or str(args.imgsz).strip().lower() == "auto"
+    imgsz_val = 320 if auto_bench else int(args.imgsz)
+    par_pref = "auto" if args.parallel == "auto" else (args.parallel == "on")
 
     if args.train:
         # Train only the HOI head — no detector needed
@@ -265,7 +274,7 @@ if __name__ == "__main__":
             yolo_path=args.pose_model,
             yolo_det_path=args.det_model,
             det_prompts=det_prompts,
-            imgsz=args.imgsz,
+            imgsz=imgsz_val,
             hoi_arch=args.arch,
             init_weights=args.init_weights,
             public_weight=args.public_weight,
@@ -278,12 +287,15 @@ if __name__ == "__main__":
             yolo_path=args.pose_model,
             yolo_det_path=args.det_model,
             det_prompts=det_prompts,
-            imgsz=args.imgsz,
+            imgsz=imgsz_val,
             hoi_arch=args.arch,
             use_video_stream=args.video_stream,
+            parallel=par_pref,
             conf=args.conf,
             device=args.device,
         )
+        if auto_bench:
+            imgsz_val, _ = detector.benchmark_imgsz(target_fps=args.target_fps)
 
         if args.folder is not None:
             run_folder(detector, folder_path=args.folder, save_path=args.save)
@@ -296,6 +308,6 @@ if __name__ == "__main__":
                 pose_model=args.pose_model,
                 det_model=args.det_model,
                 det_prompts=det_prompts,
-                imgsz=args.imgsz,
+                imgsz=imgsz_val,
                 backend_name=args.backend,
             )

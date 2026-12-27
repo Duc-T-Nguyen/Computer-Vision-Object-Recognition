@@ -280,7 +280,8 @@ class InteractiveHOIWindow:
         y += 18
 
         preset_lbl = self.current_preset()["label"]
-        vid_flag = " +Vid" if info.get("video_stream") else ""
+        vid_flag = " +AsyncVid" if info.get("video_stream") else ""
+        pmode = info.get("parallel_mode", "")
         rows = [
             ("Preset", preset_lbl),
             ("Backend", f"{info.get('backend_name', 'ultralytics')}{vid_flag}"),
@@ -289,7 +290,7 @@ class InteractiveHOIWindow:
             ("HOI Head", f"{info.get('hoi_arch', 'hybrid').upper()} ({info.get('hoi_params', 0)/1000:.1f}K)"),
             ("Checkpoint", info.get("checkpoint", "untrained")),
             ("Window", f"T={info.get('seq_len', 10)}  F={info.get('feat_dim', 125)}"),
-            ("Runtime", f"{info.get('device', 'cpu')} | sz={info.get('imgsz', 320)} | ROI={'ON' if info.get('roi_crop', True) else 'OFF'}"),
+            ("Runtime", f"{info.get('device', 'cpu')} ({pmode}) | sz={info.get('imgsz', 320)} | ROI={'ON' if info.get('roi_crop', True) else 'OFF'}"),
         ]
         if info.get("prompts"):
             p_str = ", ".join(info["prompts"][:4]) + ("..." if len(info["prompts"]) > 4 else "")

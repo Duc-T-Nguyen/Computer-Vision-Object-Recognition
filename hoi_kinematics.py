@@ -433,6 +433,9 @@ class PairwiseInteractionScorer(nn.Module):
             nn.Linear(16, 1),
         )
         self._init_calibrated_weights()
+        # Preallocated reusable feature buffers (zero per-frame tensor alloc)
+        self._feat_cpu_buf = torch.zeros((32, 8), dtype=torch.float32)
+        self._feat_dev_buf: Optional[torch.Tensor] = None
 
     def _init_calibrated_weights(self):
         with torch.no_grad():
@@ -517,8 +520,23 @@ class PairwiseInteractionScorer(nn.Module):
         if not valid_objs:
             return None
 
+        n = len(valid_objs)
+        if n > self._feat_cpu_buf.shape[0]:
+            self._feat_cpu_buf = torch.zeros((n, 8), dtype=torch.float32)
+            self._feat_dev_buf = None
+        for i, row in enumerate(feats):
+            for j in range(8):
+                self._feat_cpu_buf[i, j] = row[j]
+
         dev = next(self.parameters()).device
-        x = torch.tensor(feats, dtype=torch.float32, device=dev)
+        if dev.type == "cpu":
+            x = self._feat_cpu_buf[:n]
+        else:
+            if self._feat_dev_buf is None or self._feat_dev_buf.device != dev or self._feat_dev_buf.shape[0] < n:
+                self._feat_dev_buf = torch.empty_like(self._feat_cpu_buf, device=dev)
+            self._feat_dev_buf[:n].copy_(self._feat_cpu_buf[:n], non_blocking=True)
+            x = self._feat_dev_buf[:n]
+
         scores = self.mlp(x).squeeze(-1).cpu().numpy()
         best_idx = int(np.argmax(scores))
         return valid_objs[best_idx]

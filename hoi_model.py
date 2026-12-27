@@ -437,12 +437,111 @@ class PerceptionBackend(Protocol):
         ...
 
 
+def resolve_device_parallelism(
+    device: str = "cpu",
+    parallel: "bool | str" = "auto",
+) -> Tuple[bool, str]:
+    """
+    Choose thread/stream parallelism strategy based on the execution device:
+      - `cpu`  : multi-threaded (`ThreadPoolExecutor`) for parallel pose + det
+      - `cuda` : multi-threaded with dedicated `torch.cuda.Stream` per model
+      - `mps`  : sequential (`False`) on Apple Metal to avoid MPSGraph thread
+                 contention and command-queue stalls
+    Pass `parallel=True` or `parallel=False` to explicitly override `"auto"`.
+    """
+    dev_type = str(device).split(":")[0].lower()
+    if isinstance(parallel, str):
+        p_norm = parallel.strip().lower()
+        if p_norm in ("auto", ""):
+            if dev_type == "mps":
+                return False, "mps_serial"
+            if dev_type == "cuda" and torch.cuda.is_available():
+                return True, "cuda_streams"
+            return True, "cpu_threads"
+        elif p_norm in ("true", "1", "yes", "on"):
+            return True, ("cuda_streams" if (dev_type == "cuda" and torch.cuda.is_available()) else "forced_threads")
+        else:
+            return False, "serial"
+    if parallel:
+        return True, ("cuda_streams" if (dev_type == "cuda" and torch.cuda.is_available()) else "cpu_threads")
+    return False, "serial"
+
+
+def _sync_device(device: str) -> None:
+    dev_type = str(device).split(":")[0].lower()
+    if dev_type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    elif dev_type == "mps" and hasattr(torch, "mps") and torch.backends.mps.is_available():
+        torch.mps.synchronize()
+
+
+def benchmark_perception_imgsz(
+    backend: "PerceptionBackend",
+    candidates: Tuple[int, ...] = (192, 256, 320, 416),
+    target_fps: float = 25.0,
+    warmup: int = 2,
+    iters: int = 5,
+    sample_frame: Optional[np.ndarray] = None,
+) -> Tuple[int, List[dict]]:
+    """
+    Benchmark candidate `imgsz` values on the active `PerceptionBackend` and
+    device, selecting the highest resolution that meets `target_fps` (or the
+    fastest candidate if none reaches `target_fps`). Updates `backend.imgsz`.
+    """
+    import time as _time
+    if hasattr(backend, "ensure_loaded"):
+        backend.ensure_loaded()
+    frame = sample_frame if sample_frame is not None else np.random.randint(0, 255, (480, 640, 3), dtype=np.uint8)
+    dev = getattr(backend, "device", "cpu")
+    orig_imgsz = getattr(backend, "imgsz", YOLO_IMGSZ)
+    budget_ms = 1000.0 / max(float(target_fps), 1.0)
+
+    results: List[dict] = []
+    print(f"\n[Benchmark] Benchmarking imgsz={list(candidates)} on [{backend.name}] device={dev} (target>={target_fps:.1f} FPS / <={budget_ms:.1f}ms)...")
+    for sz in candidates:
+        backend.imgsz = int(sz)
+        for _ in range(max(1, warmup)):
+            backend.detect(frame)
+        _sync_device(dev)
+
+        times_ms = []
+        for _ in range(max(1, iters)):
+            t0 = _time.perf_counter()
+            backend.detect(frame)
+            _sync_device(dev)
+            times_ms.append((_time.perf_counter() - t0) * 1000.0)
+
+        avg_ms = float(np.mean(times_ms))
+        p95_ms = float(np.percentile(times_ms, 95))
+        fps = 1000.0 / max(avg_ms, 1e-3)
+        ok = avg_ms <= budget_ms
+        results.append({"imgsz": int(sz), "avg_ms": avg_ms, "p95_ms": p95_ms, "fps": fps, "meets_target": ok})
+        tag = "OK" if ok else "slow"
+        print(f"  imgsz={sz:3d}  avg={avg_ms:6.1f}ms  p95={p95_ms:6.1f}ms  FPS={fps:5.1f}  [{tag}]")
+
+    passing = [r for r in results if r["meets_target"]]
+    if passing:
+        chosen = max(passing, key=lambda r: r["imgsz"])
+    else:
+        chosen = min(results, key=lambda r: r["avg_ms"]) if results else {"imgsz": orig_imgsz, "avg_ms": 0.0, "fps": 0.0}
+
+    best_sz = int(chosen["imgsz"])
+    backend.imgsz = best_sz
+    print(f"[Benchmark] Selected imgsz={best_sz} ({chosen['avg_ms']:.1f}ms / {chosen['fps']:.1f} FPS)\n")
+    return best_sz, results
+
+
 class UltralyticsDualBackend:
     """
-    Parallel dual-model Ultralytics backend implementing `PerceptionBackend`.
+    Device-aware dual-model Ultralytics backend implementing `PerceptionBackend`.
     Supports any Ultralytics pose model (`yolov8n-pose.pt`, `yolo11s-pose.pt`, ...)
     paired with any Ultralytics detector (`yolov8n.pt`, `yolo11s.pt`, `rtdetr-l.pt`,
     `yolov8s-worldv2.pt`, `yoloe-11s-seg.pt`, ...).
+
+    Parallelism (`parallel="auto"`):
+      - `cpu`  -> 2-thread `ThreadPoolExecutor`
+      - `cuda` -> 2 threads with dedicated `torch.cuda.Stream`s
+      - `mps`  -> serial execution (avoids Apple Metal thread contention)
     """
     def __init__(
         self,
@@ -453,7 +552,7 @@ class UltralyticsDualBackend:
         device:      str = "cpu",
         person_conf: float = PERSON_CONF,
         object_conf: float = OBJECT_CONF,
-        parallel:    bool = True,
+        parallel:    "bool | str" = "auto",
     ):
         self.pose_model_path = pose_model
         self.det_model_path = det_model
@@ -462,7 +561,7 @@ class UltralyticsDualBackend:
         self.device = device
         self.person_conf = person_conf
         self.object_conf = object_conf
-        self.parallel = parallel
+        self.parallel, self.parallel_mode = resolve_device_parallelism(device, parallel)
 
         self.name = f"ultralytics({Path(pose_model).stem}+{Path(det_model).stem})"
         prompt_sig = ",".join(self.det_prompts) if self.det_prompts else ""
@@ -476,7 +575,37 @@ class UltralyticsDualBackend:
         self._is_open_vocab = False
         self._neg_class_ids: Set[int] = set()
         self._vis_pooler = NeckRoIVisualPooler(out_dim=VISUAL_ROI_DIM)
-        self._pool = ThreadPoolExecutor(max_workers=2) if parallel else None
+        self._pool = ThreadPoolExecutor(max_workers=2) if self.parallel else None
+        self._pose_stream = torch.cuda.Stream() if self.parallel_mode == "cuda_streams" else None
+        self._det_stream = torch.cuda.Stream() if self.parallel_mode == "cuda_streams" else None
+
+    def _run_pose(self, img: np.ndarray):
+        if self._pose_stream is not None:
+            with torch.cuda.stream(self._pose_stream):
+                res = self._yolo_pose(
+                    img, classes=[PERSON_CLS], conf=self.person_conf,
+                    imgsz=self.imgsz, verbose=False, device=self.device,
+                )
+            self._pose_stream.synchronize()
+            return res
+        return self._yolo_pose(
+            img, classes=[PERSON_CLS], conf=self.person_conf,
+            imgsz=self.imgsz, verbose=False, device=self.device,
+        )
+
+    def _run_det(self, img: np.ndarray, conf: float):
+        if self._det_stream is not None:
+            with torch.cuda.stream(self._det_stream):
+                res = self._yolo_det(
+                    img, conf=conf, imgsz=self.imgsz,
+                    verbose=False, device=self.device,
+                )
+            self._det_stream.synchronize()
+            return res
+        return self._yolo_det(
+            img, conf=conf, imgsz=self.imgsz,
+            verbose=False, device=self.device,
+        )
 
     def ensure_loaded(self):
         if self._yolo_pose is not None and self._yolo_det is not None:
@@ -485,7 +614,7 @@ class UltralyticsDualBackend:
         from ultralytics import YOLO
         print(
             f"[HOI] Loading perception backend [{self.name}] "
-            f"(imgsz={self.imgsz}, parallel={self.parallel})"
+            f"(imgsz={self.imgsz}, parallel={self.parallel} [{self.parallel_mode}])"
         )
         self._yolo_pose = YOLO(self.pose_model_path)
         self._vis_pooler.attach(self._yolo_pose)
@@ -495,21 +624,13 @@ class UltralyticsDualBackend:
 
         dummy = np.zeros((480, 640, 3), dtype=np.uint8)
         if self._pool is not None:
-            fp = self._pool.submit(
-                self._yolo_pose, dummy, classes=[PERSON_CLS], conf=self.person_conf,
-                imgsz=self.imgsz, verbose=False, device=self.device,
-            )
-            fd = self._pool.submit(
-                self._yolo_det, dummy, conf=self.object_conf,
-                imgsz=self.imgsz, verbose=False, device=self.device,
-            )
+            fp = self._pool.submit(self._run_pose, dummy)
+            fd = self._pool.submit(self._run_det, dummy, self.object_conf)
             fp.result()
             fd.result()
         else:
-            self._yolo_pose(dummy, classes=[PERSON_CLS], conf=self.person_conf,
-                            imgsz=self.imgsz, verbose=False, device=self.device)
-            self._yolo_det(dummy, conf=self.object_conf,
-                           imgsz=self.imgsz, verbose=False, device=self.device)
+            self._run_pose(dummy)
+            self._run_det(dummy, self.object_conf)
         print("[HOI] Perception backend ready.")
 
     def detect(
@@ -533,25 +654,13 @@ class UltralyticsDualBackend:
 
         det_conf = OPEN_VOCAB_CONF if self._is_open_vocab else self.object_conf
         if self._pool is not None:
-            fp = self._pool.submit(
-                self._yolo_pose, frame_bgr, classes=[PERSON_CLS], conf=self.person_conf,
-                imgsz=self.imgsz, verbose=False, device=self.device,
-            )
-            fd = self._pool.submit(
-                self._yolo_det, det_input, conf=det_conf,
-                imgsz=self.imgsz, verbose=False, device=self.device,
-            )
+            fp = self._pool.submit(self._run_pose, frame_bgr)
+            fd = self._pool.submit(self._run_det, det_input, det_conf)
             pose_r = fp.result()[0]
             det_r = fd.result()[0]
         else:
-            pose_r = self._yolo_pose(
-                frame_bgr, classes=[PERSON_CLS], conf=self.person_conf,
-                imgsz=self.imgsz, verbose=False, device=self.device,
-            )[0]
-            det_r = self._yolo_det(
-                det_input, conf=det_conf,
-                imgsz=self.imgsz, verbose=False, device=self.device,
-            )[0]
+            pose_r = self._run_pose(frame_bgr)[0]
+            det_r = self._run_det(det_input, det_conf)[0]
 
         if debug:
             print(f"\n--- Backend [{self.name}] roi={det_offset if roi_arr is not None else 'full'} ---")
@@ -1760,6 +1869,7 @@ class OnePassHOINet(nn.Module):
         smooth_alpha:     float = 0.50,
         roi_crop:         bool = True,
         use_video_stream: bool = False,
+        parallel:         "bool | str" = "auto",
         device:           Optional[str] = None,
     ):
         super().__init__()
@@ -1774,6 +1884,7 @@ class OnePassHOINet(nn.Module):
         self.smooth_alpha = smooth_alpha
         self.roi_crop = roi_crop
         self.use_video_stream = use_video_stream
+        self.parallel_pref = parallel
         self.device_str = device or (
             "mps" if torch.backends.mps.is_available() else
             "cuda" if torch.cuda.is_available() else "cpu"
@@ -1790,9 +1901,20 @@ class OnePassHOINet(nn.Module):
         self._obj_tracker = KalmanBoxTracker(iou_thresh=0.12, max_dist_ratio=2.5, max_age=8)
         self._hand_analyzer = HandStateAnalyzer(use_mediapipe=True)
         self._video_branch: Optional[StreamingVideoBranch] = (
-            StreamingVideoBranch(out_dim=VISUAL_ROI_DIM, pretrained=True).to(self.device_str)
+            StreamingVideoBranch(
+                out_dim=VISUAL_ROI_DIM,
+                pretrained=True,
+                async_mode=True,
+                device=self.device_str,
+            )
             if use_video_stream else None
         )
+        # Preallocated reusable inference sequence buffers (zero per-frame alloc)
+        self._seq_np_buf: Optional[np.ndarray] = None
+        self._seq_cpu_buf: Optional[torch.Tensor] = None
+        self._seq_dev_buf: Optional[torch.Tensor] = None
+        self._vis_zero_buf = np.zeros(VISUAL_ROI_DIM, dtype=np.float32)
+        self._hand_box_buf = np.empty(4, dtype=np.float32)
         self._track_states: Dict[int, dict] = {}
         self._primary_person_id: Optional[int] = None
         self._last_roi_person: Optional[Tuple[np.ndarray, np.ndarray]] = None
@@ -1845,6 +1967,7 @@ class OnePassHOINet(nn.Module):
             "imgsz": self.imgsz,
             "roi_crop": self.roi_crop,
             "video_stream": self.use_video_stream,
+            "parallel_mode": getattr(self._backend, "parallel_mode", "single_pass"),
             "device": self.device_str,
             "checkpoint": Path(self.checkpoint_path).name if self.checkpoint_path else "untrained",
             "latency_ms": self._last_latency_ms,
@@ -1852,8 +1975,43 @@ class OnePassHOINet(nn.Module):
             "obj_label": self._last_obj_label,
         }
 
+    def benchmark_imgsz(
+        self,
+        candidates: Tuple[int, ...] = (192, 256, 320, 416),
+        target_fps: float = 25.0,
+        sample_frame: Optional[np.ndarray] = None,
+    ) -> Tuple[int, List[dict]]:
+        """Benchmark candidate `imgsz` values and configure this net to the best one."""
+        self._ensure_perception()
+        best_sz, results = benchmark_perception_imgsz(
+            self._backend,
+            candidates=candidates,
+            target_fps=target_fps,
+            sample_frame=sample_frame,
+        )
+        self.imgsz = best_sz
+        return best_sz, results
+
+    def _ensure_seq_buffers(self, head_device: torch.device) -> Tuple[np.ndarray, torch.Tensor, torch.Tensor]:
+        in_dim = int(self.head.in_dim)
+        if (
+            self._seq_np_buf is None
+            or self._seq_np_buf.shape != (self.seq_len, in_dim)
+            or self._seq_dev_buf is None
+            or self._seq_dev_buf.device != head_device
+        ):
+            self._seq_np_buf = np.empty((self.seq_len, in_dim), dtype=np.float32)
+            self._seq_cpu_buf = torch.from_numpy(self._seq_np_buf).unsqueeze(0)
+            if head_device.type == "cpu":
+                self._seq_dev_buf = self._seq_cpu_buf
+            else:
+                self._seq_dev_buf = torch.empty((1, self.seq_len, in_dim), dtype=torch.float32, device=head_device)
+        return self._seq_np_buf, self._seq_cpu_buf, self._seq_dev_buf
+
     def close(self):
         self._hand_analyzer.close()
+        if self._video_branch is not None:
+            self._video_branch.close()
         if self._backend is not None and self._owns_backend:
             self._backend.close()
 
@@ -1866,6 +2024,7 @@ class OnePassHOINet(nn.Module):
                 det_prompts=self.det_prompts,
                 imgsz=self.imgsz,
                 device=self.device_str,
+                parallel=self.parallel_pref,
             )
             self._owns_backend = True
         if hasattr(self._backend, "ensure_loaded"):
@@ -1996,13 +2155,21 @@ class OnePassHOINet(nn.Module):
             else:
                 hx, hy = min(hands.values(), key=lambda pt: pt[1])
             hr = max(20.0, 0.35 * t_scale)
-            dom_hand_box = np.array([max(0.0, hx - hr), max(0.0, hy - hr), min(float(W), hx + hr), min(float(H), hy + hr)], dtype=np.float32)
+            self._hand_box_buf[0] = max(0.0, hx - hr)
+            self._hand_box_buf[1] = max(0.0, hy - hr)
+            self._hand_box_buf[2] = min(float(W), hx + hr)
+            self._hand_box_buf[3] = min(float(H), hy + hr)
+            dom_hand_box = self._hand_box_buf
 
-        vis_vec = np.zeros(VISUAL_ROI_DIM, dtype=np.float32)
         if det_out.visual_pooler is not None:
             vis_vec = det_out.visual_pooler.pool_visual_token(dom_hand_box, obj_bbox, W, H)
+        else:
+            vis_vec = self._vis_zero_buf
         if self._video_branch is not None:
-            vid_vec = self._video_branch.extract_crop_token(frame_bgr, roi_bbox if roi_bbox is not None else pbox, device=self.device_str)
+            # Non-blocking async submit + instant O(1) read of latest TSM token
+            vid_vec = self._video_branch.extract_crop_token(
+                frame_bgr, roi_bbox if roi_bbox is not None else pbox
+            )
             vis_vec = (0.5 * vis_vec + 0.5 * vid_vec).astype(np.float32)
 
         feat, st["prev_state"] = encode_frame_invariant(
@@ -2011,17 +2178,25 @@ class OnePassHOINet(nn.Module):
         )
         st["feat_buf"].append(feat)
 
-        buf_list = list(st["feat_buf"])
-        if len(buf_list) < self.seq_len:
-            pad = [buf_list[0]] * (self.seq_len - len(buf_list))
-            buf_list = pad + buf_list
-
-        seq_np = np.stack(buf_list, axis=0)  # (T, 125)
-        # Support both full 125-dim heads and legacy 81-dim checkpoints seamlessly
-        seq_np = seq_np[:, :self.head.in_dim]
+        # Fill preallocated reusable (1, T, in_dim) tensor in-place (zero per-frame alloc)
         head_device = next(self.head.parameters()).device
-        seq_t = torch.from_numpy(seq_np).unsqueeze(0).to(head_device)
-        logits = self.head(seq_t)
+        seq_np_buf, seq_cpu_buf, seq_dev_buf = self._ensure_seq_buffers(head_device)
+        in_dim = seq_np_buf.shape[1]
+        buf = st["feat_buf"]
+        n_buf = len(buf)
+        pad_n = self.seq_len - n_buf
+        if pad_n > 0:
+            first_f = buf[0][:in_dim]
+            seq_np_buf[:pad_n] = first_f
+            for i, f in enumerate(buf):
+                seq_np_buf[pad_n + i] = f[:in_dim]
+        else:
+            for i, f in enumerate(buf):
+                seq_np_buf[i] = f[:in_dim]
+
+        if seq_dev_buf is not seq_cpu_buf:
+            seq_dev_buf.copy_(seq_cpu_buf, non_blocking=True)
+        logits = self.head(seq_dev_buf)
         probs = F.softmax(logits, dim=1)[0].cpu().numpy()
 
         frame_scores = {c: float(probs[i]) for i, c in enumerate(HOI_CLASSES)}
@@ -2128,6 +2303,7 @@ class HOIDetector:
         imgsz:            int = YOLO_IMGSZ,
         hoi_arch:         str = "hybrid",
         use_video_stream: bool = False,
+        parallel:         "bool | str" = "auto",
         device:           str = "cuda" if torch.cuda.is_available() else "cpu",
         conf:             float = 0.40,
         smooth_alpha:     float = 0.50,
@@ -2144,6 +2320,7 @@ class HOIDetector:
             hoi_arch=hoi_arch,
             smooth_alpha=smooth_alpha,
             use_video_stream=use_video_stream,
+            parallel=parallel,
             device=device,
         ).to(device)
         self.net._ensure_perception()
@@ -2157,6 +2334,9 @@ class HOIDetector:
 
     def switch_backend(self, **kwargs):
         self.net.switch_backend(**kwargs)
+
+    def benchmark_imgsz(self, **kwargs):
+        return self.net.benchmark_imgsz(**kwargs)
 
     def model_info(self) -> dict:
         return self.net.model_info()

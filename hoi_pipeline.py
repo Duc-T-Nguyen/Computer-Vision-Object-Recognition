@@ -59,6 +59,7 @@ def _parse_prompts(raw):
 
 def train_model(args):
     save_path = args.checkpoint or "checkpoints/hoi_head.pt"
+    imgsz_val = 320 if str(args.imgsz).strip().lower() == "auto" else int(args.imgsz)
     print("[Train] Building clip-level temporal dataset from:", args.data)
     train_hoi_head(
         data_root=args.data,
@@ -71,7 +72,7 @@ def train_model(args):
         yolo_path=args.pose_model,
         yolo_det_path=args.det_model,
         det_prompts=_parse_prompts(args.prompts),
-        imgsz=args.imgsz,
+        imgsz=imgsz_val,
         hoi_arch=args.arch,
         init_weights=args.init_weights,
         public_weight=args.public_weight,
@@ -82,15 +83,19 @@ def train_model(args):
 def run_live(args):
     device = args.device
     prompts = _parse_prompts(args.prompts)
+    auto_bench = args.benchmark_imgsz or str(args.imgsz).strip().lower() == "auto"
+    imgsz_val = 320 if auto_bench else int(args.imgsz)
+    par_pref = "auto" if args.parallel == "auto" else (args.parallel == "on")
 
     model = OnePassHOINet(
         backend_name=args.backend,
         yolo_pose_path=args.pose_model,
         yolo_det_path=args.det_model,
         det_prompts=prompts,
-        imgsz=args.imgsz,
+        imgsz=imgsz_val,
         hoi_arch=args.arch,
         use_video_stream=args.video_stream,
+        parallel=par_pref,
         device=device,
     ).to(device)
     model_summary(model.head)
@@ -102,13 +107,15 @@ def run_live(args):
             print(f"[Pipeline] WARNING: checkpoint not found ({args.checkpoint}) → random weights")
     model.eval()
     model._ensure_perception()
+    if auto_bench:
+        imgsz_val, _ = model.benchmark_imgsz(target_fps=args.target_fps)
 
     cam = LatestFrameCamera(camera_idx=args.camera, width=W, height=H, fps=30)
     ui = InteractiveHOIWindow(
         window_name="HOI - OnePassHOINet Studio",
         start_running=(not args.start_paused),
     )
-    ui.ensure_initial_preset(args.pose_model, args.det_model, prompts=prompts, imgsz=args.imgsz, backend_name=args.backend)
+    ui.ensure_initial_preset(args.pose_model, args.det_model, prompts=prompts, imgsz=imgsz_val, backend_name=args.backend)
     ui.attach()
 
     writer = None
@@ -200,8 +207,14 @@ def parse_args():
                    help="Object detector weights (e.g. yolov8n.pt, yolo11s.pt, rtdetr-l.pt, yolov8s-worldv2.pt)")
     p.add_argument("--prompts", default=None,
                    help="Comma-separated open-vocab object prompts for YOLO-World/YOLOE")
-    p.add_argument("--imgsz", type=int, default=320,
-                   help="Inference image size for pose/object perception (default: 320)")
+    p.add_argument("--imgsz", default="320",
+                   help="Inference image size (int like 320, or 'auto' to benchmark & pick best)")
+    p.add_argument("--benchmark-imgsz", action="store_true", dest="benchmark_imgsz",
+                   help="Benchmark candidate imgsz values (192,256,320,416) and select optimal")
+    p.add_argument("--target-fps", type=float, default=25.0, dest="target_fps",
+                   help="Target FPS budget for --imgsz auto / --benchmark-imgsz (default: 25.0)")
+    p.add_argument("--parallel", default="auto", choices=["auto", "on", "off"],
+                   help="Thread/stream parallelism for dual perception: auto (device-aware), on, or off")
     p.add_argument("--arch", default="hybrid", choices=["hybrid", "query_hoi", "tcn"],
                    help="HOI head architecture: hybrid (4-stream TCN+GRU), query_hoi (DETR-style Query Transformer), or tcn")
     p.add_argument("--video-stream", action="store_true", dest="video_stream",

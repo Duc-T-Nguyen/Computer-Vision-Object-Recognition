@@ -9,6 +9,7 @@ Foundation Branch (Temporal-Shift MobileNetV3), and ONNX/CoreML Acceleration.
 import glob
 import math
 import os
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -38,6 +39,11 @@ class NeckRoIVisualPooler:
         self.latest_p3: Optional[torch.Tensor] = None
         self.latest_p4: Optional[torch.Tensor] = None
         self._handles: list = []
+        # Preallocated reusable RoI coordinate buffers (zero per-frame tensor alloc)
+        self._roi_cpu_buf = torch.zeros((3, 5), dtype=torch.float32)
+        self._roi_dev_buf: Optional[torch.Tensor] = None
+        self._zero_token = np.zeros(out_dim, dtype=np.float32)
+        self._ub_buf = np.empty(4, dtype=np.float32)
 
     def attach(self, ultra_model) -> None:
         self.detach()
@@ -101,37 +107,46 @@ class NeckRoIVisualPooler:
     ) -> np.ndarray:
         """
         Pool a deterministic `VISUAL_ROI_DIM` (32d) visual interaction descriptor
-        from `latest_p3` around `[hand, object, union]`.
+        from `latest_p3` around `[hand, object, union]` using preallocated buffers.
         """
         if self.latest_p3 is None or (hand_box is None and obj_box is None):
-            return np.zeros(self.out_dim, dtype=np.float32)
+            return self._zero_token.copy()
 
         fmap = self.latest_p3.float()  # (1, C, Hf, Wf)
         _, C, Hf, Wf = fmap.shape
 
         hb = hand_box if hand_box is not None else obj_box
         ob = obj_box if obj_box is not None else hand_box
-        ub = np.array([
-            min(hb[0], ob[0]), min(hb[1], ob[1]),
-            max(hb[2], ob[2]), max(hb[3], ob[3]),
-        ], dtype=np.float32)
+        ub = self._ub_buf
+        ub[0] = hb[0] if hb[0] < ob[0] else ob[0]
+        ub[1] = hb[1] if hb[1] < ob[1] else ob[1]
+        ub[2] = hb[2] if hb[2] > ob[2] else ob[2]
+        ub[3] = hb[3] if hb[3] > ob[3] else ob[3]
 
-        rois = torch.tensor([
-            self._img_box_to_feat_box(hb, orig_w, orig_h, Wf, Hf),
-            self._img_box_to_feat_box(ob, orig_w, orig_h, Wf, Hf),
-            self._img_box_to_feat_box(ub, orig_w, orig_h, Wf, Hf),
-        ], dtype=torch.float32, device=fmap.device)
+        # Fill preallocated (3, 5) CPU buffer in-place
+        for row_i, bx in enumerate((hb, ob, ub)):
+            coords = self._img_box_to_feat_box(bx, orig_w, orig_h, Wf, Hf)
+            self._roi_cpu_buf[row_i, 0] = coords[0]
+            self._roi_cpu_buf[row_i, 1] = coords[1]
+            self._roi_cpu_buf[row_i, 2] = coords[2]
+            self._roi_cpu_buf[row_i, 3] = coords[3]
+            self._roi_cpu_buf[row_i, 4] = coords[4]
+
+        if fmap.device.type == "cpu":
+            rois = self._roi_cpu_buf
+        else:
+            if self._roi_dev_buf is None or self._roi_dev_buf.device != fmap.device:
+                self._roi_dev_buf = torch.empty((3, 5), dtype=torch.float32, device=fmap.device)
+            self._roi_dev_buf.copy_(self._roi_cpu_buf, non_blocking=True)
+            rois = self._roi_dev_buf
 
         pooled = roi_align(fmap, rois, output_size=(3, 3), spatial_scale=1.0, aligned=True)  # (3, C, 3, 3)
-        # Channel-group summary: mean & max across (3x3) for each of the 3 RoIs -> (3, 2, C)
         p_mean = pooled.mean(dim=(2, 3))          # (3, C)
         p_max = pooled.amax(dim=(2, 3))           # (3, C)
         raw = torch.cat([p_mean.reshape(-1), p_max.reshape(-1)], dim=0)  # 6*C
-        # Adaptive average pool down to fixed `out_dim` (model-width agnostic: works for C=64, 128, 256!)
         vec = F.adaptive_avg_pool1d(raw.view(1, 1, -1), self.out_dim).view(-1)
         norm = torch.linalg.norm(vec) + 1e-6
-        vec = (vec / norm).cpu().numpy().astype(np.float32)
-        return vec
+        return (vec / norm).cpu().numpy().astype(np.float32)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -451,17 +466,31 @@ class QueryHOITransformer(nn.Module):
 
 
 # ══════════════════════════════════════════════════════════════
-# 4. Streaming Causal Video Foundation Branch (MoViNet-style TSM)
+# 4. Async Streaming Causal Video Foundation Branch (MoViNet-style TSM)
 # ══════════════════════════════════════════════════════════════
 class StreamingVideoBranch(nn.Module):
     """
     MoViNet-inspired Causal Streaming Video Action Encoder using a pretrained
-    MobileNetV3-Small stem/backbone augmented with a causal frame-to-frame
-    Temporal Shift buffer (`1/8` channels shifted from `t-1` and `t-2`).
-    Sees raw pixel motion blur and unboxed small objects directly from a
-    `160x160` upper-body/hand crop, outputting a 32-dim streaming video token!
+    MobileNetV3-Small backbone augmented with causal frame-to-frame Temporal
+    Shift registers (`1/8` channels shifted from `t-1`).
+
+    Features:
+      - Preallocated & reused input/normalization/shift tensors (zero per-frame alloc).
+      - Non-blocking asynchronous background worker (`async_mode=True`) with a
+        1-slot latest-crop inbox so the main HOI loop never blocks on MobileNetV3.
+      - Device-aware placement: when main perception runs on Apple MPS, the async
+        worker defaults to CPU to avoid Metal command-queue thread contention; on
+        CUDA it uses its own dedicated `torch.cuda.Stream`.
     """
-    def __init__(self, out_dim: int = VISUAL_ROI_DIM, pretrained: bool = True):
+    INPUT_SIZE = 160
+
+    def __init__(
+        self,
+        out_dim: int = VISUAL_ROI_DIM,
+        pretrained: bool = True,
+        async_mode: bool = True,
+        device: str = "cpu",
+    ):
         super().__init__()
         from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
         try:
@@ -469,6 +498,12 @@ class StreamingVideoBranch(nn.Module):
             backbone = mobilenet_v3_small(weights=weights)
         except Exception:
             backbone = mobilenet_v3_small(weights=None)
+
+        self.out_dim = out_dim
+        # On MPS, run the async worker on CPU to avoid MPSGraph thread contention
+        dev_type = str(device).split(":")[0].lower()
+        self.worker_device = "cpu" if (async_mode and dev_type == "mps") else str(device)
+        self.async_mode = bool(async_mode)
 
         self.stage1 = backbone.features[:4]   # -> 24 ch
         self.stage2 = backbone.features[4:9]  # -> 48 ch
@@ -479,53 +514,170 @@ class StreamingVideoBranch(nn.Module):
             nn.Linear(576, out_dim),
             nn.LayerNorm(out_dim),
         )
+        self.register_buffer(
+            "_mean",
+            torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_std",
+            torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+
+        # Preallocated reusable inference buffers
+        sz = self.INPUT_SIZE
+        self._resized_bgr = np.empty((sz, sz, 3), dtype=np.uint8)
+        self._rgb_u8 = np.empty((sz, sz, 3), dtype=np.uint8)
+        self._chw_np = np.empty((1, 3, sz, sz), dtype=np.float32)
+        self._in_cpu = torch.from_numpy(self._chw_np)
+        self._in_dev: Optional[torch.Tensor] = None
+
         self._prev_s1: Optional[torch.Tensor] = None
         self._prev_s2: Optional[torch.Tensor] = None
+        self._cuda_stream = (
+            torch.cuda.Stream()
+            if (self.worker_device.startswith("cuda") and torch.cuda.is_available())
+            else None
+        )
+
+        # Async 1-slot latest-crop worker state
+        self._lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._pending_crop: Optional[np.ndarray] = None
+        self._latest_token = np.zeros(out_dim, dtype=np.float32)
+        self._frames_processed = 0
+        self._worker: Optional[threading.Thread] = None
+
+        self.to(self.worker_device)
+        self.eval()
+        if self.async_mode:
+            self._start_worker()
+
+    def _start_worker(self):
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._stop_event.clear()
+        self._worker = threading.Thread(
+            target=self._worker_loop, name="hoi-async-video-stream", daemon=True
+        )
+        self._worker.start()
+
+    def _worker_loop(self):
+        while not self._stop_event.is_set():
+            self._wake_event.wait(timeout=0.05)
+            self._wake_event.clear()
+            if self._stop_event.is_set():
+                break
+            with self._lock:
+                crop = self._pending_crop
+                self._pending_crop = None
+            if crop is None:
+                continue
+            try:
+                tok = self._infer_crop_sync(crop)
+                with self._lock:
+                    self._latest_token = tok
+                    self._frames_processed += 1
+            except Exception:
+                pass
 
     def reset_state(self):
-        self._prev_s1 = None
-        self._prev_s2 = None
+        with self._lock:
+            self._pending_crop = None
+            self._latest_token.fill(0.0)
+            self._prev_s1 = None
+            self._prev_s2 = None
 
-    def _causal_shift(self, feat: torch.Tensor, prev: Optional[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
+    def close(self):
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._worker is not None and self._worker.is_alive():
+            self._worker.join(timeout=1.0)
+        self._worker = None
+
+    @staticmethod
+    def _causal_shift(feat: torch.Tensor, prev: Optional[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
         C = feat.shape[1]
         fold = max(1, C // 8)
         cur_cache = feat[:, :fold].detach().clone()
-        if prev is not None and prev.shape == cur_cache.shape:
-            shifted = feat.clone()
-            shifted[:, :fold] = prev
-            return shifted, cur_cache
+        if prev is not None and prev.shape == cur_cache.shape and prev.device == feat.device:
+            feat[:, :fold].copy_(prev)
         return feat, cur_cache
+
+    def _prepare_crop(self, frame_bgr: np.ndarray, roi_xyxy: Optional[np.ndarray]) -> np.ndarray:
+        H, W = frame_bgr.shape[:2]
+        if roi_xyxy is not None:
+            x1 = max(0, int(roi_xyxy[0])); y1 = max(0, int(roi_xyxy[1]))
+            x2 = min(W, int(roi_xyxy[2])); y2 = min(H, int(roi_xyxy[3]))
+            if (x2 - x1) > 24 and (y2 - y1) > 24:
+                return frame_bgr[y1:y2, x1:x2]
+        return frame_bgr
+
+    @torch.no_grad()
+    def _infer_crop_sync(self, crop_bgr: np.ndarray) -> np.ndarray:
+        sz = self.INPUT_SIZE
+        cv2.resize(crop_bgr, (sz, sz), dst=self._resized_bgr, interpolation=cv2.INTER_AREA)
+        cv2.cvtColor(self._resized_bgr, cv2.COLOR_BGR2RGB, dst=self._rgb_u8)
+        # Transpose HWC -> CHW & scale into preallocated float32 staging buffer
+        np.multiply(self._rgb_u8.transpose(2, 0, 1), (1.0 / 255.0), out=self._chw_np[0])
+
+        dev = self._mean.device
+        if dev.type == "cpu":
+            x = self._in_cpu
+        else:
+            if self._in_dev is None or self._in_dev.device != dev:
+                self._in_dev = torch.empty_like(self._in_cpu, device=dev)
+            self._in_dev.copy_(self._in_cpu, non_blocking=True)
+            x = self._in_dev
+
+        def _forward_body(inp: torch.Tensor) -> torch.Tensor:
+            normed = (inp - self._mean) / self._std
+            s1 = self.stage1(normed)
+            s1, self._prev_s1 = self._causal_shift(s1, self._prev_s1)
+            s2 = self.stage2(s1)
+            s2, self._prev_s2 = self._causal_shift(s2, self._prev_s2)
+            s3 = self.stage3(s2)
+            tok = self.proj(s3)[0]
+            return tok / (torch.linalg.norm(tok) + 1e-6)
+
+        if self._cuda_stream is not None:
+            with torch.cuda.stream(self._cuda_stream):
+                tok = _forward_body(x)
+            self._cuda_stream.synchronize()
+        else:
+            tok = _forward_body(x)
+        return tok.cpu().numpy().astype(np.float32)
+
+    def submit_async(self, frame_bgr: np.ndarray, roi_xyxy: Optional[np.ndarray]) -> None:
+        """Non-blocking submission of the latest crop to the async worker (drops stale crops)."""
+        crop = self._prepare_crop(frame_bgr, roi_xyxy).copy()
+        with self._lock:
+            self._pending_crop = crop
+        self._wake_event.set()
+
+    def get_latest_token(self) -> np.ndarray:
+        """Non-blocking O(1) read of the most recent streaming video token."""
+        with self._lock:
+            return self._latest_token.copy()
 
     @torch.no_grad()
     def extract_crop_token(
         self,
         frame_bgr: np.ndarray,
         roi_xyxy: Optional[np.ndarray],
-        device: str = "cpu",
+        device: Optional[str] = None,
+        async_mode: Optional[bool] = None,
     ) -> np.ndarray:
-        H, W = frame_bgr.shape[:2]
-        if roi_xyxy is not None:
-            x1 = max(0, int(roi_xyxy[0])); y1 = max(0, int(roi_xyxy[1]))
-            x2 = min(W, int(roi_xyxy[2])); y2 = min(H, int(roi_xyxy[3]))
-            crop = frame_bgr[y1:y2, x1:x2] if (x2 - x1) > 24 and (y2 - y1) > 24 else frame_bgr
-        else:
-            crop = frame_bgr
-
-        rgb = cv2.cvtColor(cv2.resize(crop, (160, 160), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
-        x = torch.from_numpy(rgb.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
-        mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
-        std = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
-        x = (x - mean) / std
-
-        self.eval()
-        s1 = self.stage1(x)
-        s1, self._prev_s1 = self._causal_shift(s1, self._prev_s1)
-        s2 = self.stage2(s1)
-        s2, self._prev_s2 = self._causal_shift(s2, self._prev_s2)
-        s3 = self.stage3(s2)
-        tok = self.proj(s3)[0]
-        tok = tok / (torch.linalg.norm(tok) + 1e-6)
-        return tok.cpu().numpy().astype(np.float32)
+        use_async = self.async_mode if async_mode is None else async_mode
+        if use_async:
+            if self._worker is None or not self._worker.is_alive():
+                self._start_worker()
+            self.submit_async(frame_bgr, roi_xyxy)
+            return self.get_latest_token()
+        crop = self._prepare_crop(frame_bgr, roi_xyxy)
+        return self._infer_crop_sync(crop)
 
 
 def export_perception_models(
