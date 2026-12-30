@@ -1,2 +1,24 @@
+# Data & checkpoints
 data/
 checkpoints/
+two_pass_checkpoints/
+
+# Output frame directories
+classified_and_detected_frames/
+testing_frames/
+
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+
+# Model weights & exported artifacts
+*.pt
+*.pth
+*.onnx
+
+# Environments & secrets
+.venv/
+.env*
+
+# OS metadata
+.DS_Store
